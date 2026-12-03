@@ -5,11 +5,12 @@
 
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -61,9 +62,25 @@ static ALLOW_INJECTED: AtomicBool = AtomicBool::new(false);
 /// 仅用于调试：逐键记录 vk / 修饰键 / 动作（含放行）。
 static DEBUG_KEYS: AtomicBool = AtomicBool::new(false);
 
-pub fn start(enabled: Arc<AtomicBool>, hook_ok: Arc<AtomicBool>) {
+/// 放行名单：前台窗口属于这些进程时完全不做映射（Alt 原样透传）。
+/// 名单来自 `config.json` 的 `passthroughApps`，文件改动会在 1 秒内自动生效。
+static PASSTHROUGH: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// 上次检查 config.json 的时间（ms）与 mtime（秒）。
+static CONFIG_CHECKED_MS: AtomicU64 = AtomicU64::new(0);
+static CONFIG_MTIME: AtomicU64 = AtomicU64::new(0);
+/// 前台窗口缓存，避免每个按键都开一次进程句柄。
+static FRONT_HWND: AtomicI64 = AtomicI64::new(-1);
+static FRONT_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+
+pub fn start(enabled: Arc<AtomicBool>, hook_ok: Arc<AtomicBool>, config: Option<PathBuf>) {
     let _ = ENABLED.set(enabled);
     let _ = HOOK_OK.set(hook_ok);
+    let _ = PASSTHROUGH.set(RwLock::new(Vec::new()));
+    if let Some(path) = config {
+        reload_config(&path);
+        let _ = CONFIG_PATH.set(path);
+    }
     ALLOW_INJECTED.store(
         std::env::var_os("KEYLAYER_ALLOW_INJECTED").is_some(),
         Ordering::Relaxed,
@@ -112,6 +129,110 @@ fn next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
+/// 完全透传：把暂扣 / 替身的修饰键先还给系统，再放行当前事件。
+unsafe fn release_and_pass(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if RALT_ACTIVE.swap(false, Ordering::Relaxed) {
+        send(&[key_input(VK_SHIFT, true)]);
+    }
+    // 暂扣的 Alt 交还给系统，后续物理 Alt 松开由系统处理
+    let held = ALT_HELD.swap(false, Ordering::Relaxed);
+    let emitted = ALT_EMITTED.swap(false, Ordering::Relaxed);
+    ALT_CONSUMED.store(false, Ordering::Relaxed);
+    if held && !emitted {
+        send(&[key_input(VK_LMENU, false)]);
+    }
+    next(code, wparam, lparam)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 前台窗口的进程是否在放行名单里。结果按窗口缓存，只在切换前台时重新解析。
+fn passthrough_active() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let key = hwnd as i64;
+        if key != FRONT_HWND.load(Ordering::Relaxed) {
+            maybe_reload_config();
+            FRONT_HWND.store(key, Ordering::Relaxed);
+            let name = process_name(hwnd);
+            let hit = name
+                .as_deref()
+                .map(|n| PASSTHROUGH.get().map(|l| l.read().map(|l| matches_list(n, &l)).unwrap_or(false)).unwrap_or(false))
+                .unwrap_or(false);
+            FRONT_PASSTHROUGH.store(hit, Ordering::Relaxed);
+            if hit {
+                debug_log(&format!("passthrough app: {:?}", name));
+            }
+        }
+        FRONT_PASSTHROUGH.load(Ordering::Relaxed)
+    }
+}
+
+/// 进程名大小写不敏感的全等匹配（`clash-verge.exe`）。
+fn matches_list(name: &str, list: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    list.iter().any(|p| lower == *p)
+}
+
+/// config.json 改动后 1 秒内生效；路径不存在或解析失败时保持上一份名单。
+fn maybe_reload_config() {
+    let Some(path) = CONFIG_PATH.get() else {
+        return;
+    };
+    let now = now_ms();
+    let last = CONFIG_CHECKED_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1000 {
+        return;
+    }
+    CONFIG_CHECKED_MS.store(now, Ordering::Relaxed);
+    reload_config(path);
+}
+
+fn reload_config(path: &Path) {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if mtime == CONFIG_MTIME.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        debug_log("config.json 解析失败，沿用上一份放行名单");
+        return;
+    };
+    let list: Vec<String> = value
+        .get("passthroughApps")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    CONFIG_MTIME.store(mtime, Ordering::Relaxed);
+    if let Some(lock) = PASSTHROUGH.get() {
+        if let Ok(mut w) = lock.write() {
+            *w = list;
+        }
+    }
+    // 名单变了，强制下一个按键重新判定前台进程
+    FRONT_HWND.store(-1, Ordering::Relaxed);
+    debug_log("passthrough list reloaded");
+}
+
 unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
         return next(code, wparam, lparam);
@@ -135,17 +256,9 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         .get()
         .map(|e| e.load(Ordering::Relaxed))
         .unwrap_or(false);
-    if !enabled {
-        if RALT_ACTIVE.swap(false, Ordering::Relaxed) {
-            send(&[key_input(VK_SHIFT, true)]);
-        }
-        // 暂扣的 Alt 交还给系统，后续物理 Alt 松开由系统处理
-        let held = ALT_HELD.swap(false, Ordering::Relaxed);
-        let emitted = ALT_EMITTED.swap(false, Ordering::Relaxed);
-        if held && !emitted {
-            send(&[key_input(VK_LMENU, false)]);
-        }
-        return next(code, wparam, lparam);
+    // 停用，或前台进程在放行名单里（例如 Clash 的热键录制框）：一个键都不拦
+    if !enabled || passthrough_active() {
+        return release_and_pass(code, wparam, lparam);
     }
 
     let vk = kb.vk_code as u8;
@@ -421,30 +534,32 @@ fn wheel(horizontal: bool, amount: i32, alt_emitted: bool) {
 
 /// 前台窗口的进程文件名，例如 `Code.exe`；用于 VS Code 白名单。
 fn foreground_process_name() -> Option<String> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(handle);
-        if ok == 0 || len == 0 {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit(['\\', '/']).next().map(|s| s.to_string())
+    unsafe { process_name(GetForegroundWindow()) }
+}
+
+/// 指定窗口所属进程的文件名，例如 `clash-verge.exe`。
+unsafe fn process_name(hwnd: HWND) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
     }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+    CloseHandle(handle);
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|s| s.to_string())
 }
 
 fn debug_log(msg: &str) {
@@ -458,5 +573,23 @@ fn debug_log(msg: &str) {
         .open(path)
     {
         let _ = writeln!(f, "[{:?}] {}", std::process::id(), msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn passthrough_match_is_case_insensitive() {
+        let l = list(&["clash-verge.exe"]);
+        assert!(matches_list("Clash-Verge.EXE", &l));
+        assert!(matches_list("clash-verge.exe", &l));
+        assert!(!matches_list("Clash.exe", &l));
+        assert!(!matches_list("Code.exe", &list(&[])));
     }
 }

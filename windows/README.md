@@ -39,6 +39,7 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 | Alt+Shift 保留选区 | `hook.rs`：不重复注入已按下的 Shift |
 | 托盘面板 | `lib.rs`：按托盘位置 / 显示器边界定位、失焦收起、点击防抖、透明无边框、按内容自适应高度 |
 | 启用状态持久化 | `%APPDATA%\com.skyblueee.keylayer\state.json` |
+| 前台进程放行名单 | `hook.rs`：`passthroughApps`，命中后整键透传（热键录制框需要真 Alt） |
 | 开机自启 | 官方 `tauri-plugin-autostart`（HKCU Run） |
 | 钩子失败自动重试 | `hook.rs` 安装循环 |
 
@@ -52,6 +53,31 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 2. **扩展键标志。** `Home/End/方向键` 属于扩展键，注入时必须带 `KEYEVENTF_EXTENDEDKEY`；否则删整行只会删掉换行符，不会删掉整行。已用原生按键序列对照验证。
 
 3. **托盘 Click 会发两次。** Windows 下 `TrayIconEvent::Click` 在按下和抬起时各发一次（`button_state` 区分）。只处理抬起，否则一次点击会把面板「打开又关掉」——表现为闪一下。另加 400ms 显示宽限期，避免点击托盘时系统短暂抢焦点导致误收起。
+
+## Alt 为什么会被「占用」
+
+左 Alt 是触发键，钩子必须暂扣它。实测（WinForms TextBox + MenuStrip，`SendInput` 直接注入，绕过本程序）：
+
+| 注入序列 | 光标位移 | 说明 |
+| --- | --- | --- |
+| 仅 Right | 3 → 4 | 基线，注入链路正常 |
+| Alt↓ → (Alt↑ + Right) 同一批 | 3 → 3 | 菜单模式把方向键吃掉 |
+| Alt↓ → Right（Alt 仍按着） | 3 → 3 | 变成 `WM_SYSKEYDOWN`，控件不当作方向键 |
+| Alt↓ → 等 400ms → (Alt↑ + Right) | 3 → 3 | 同上，与间隔无关 |
+
+结论：**「让目标应用看到 Alt」和「送出裸方向键」不可兼得**。应用一旦收到过 Alt，就进入菜单模式 / 系统键通道，合成的 Home、方向键会被吃掉。所以映射期间全局都看不到左 Alt —— 这是设计代价，不是 Clash 的问题。
+
+代价的解法是放行名单：前台窗口命中名单时，钩子一个键都不拦，Alt 原样透传。
+
+配置文件 `%APPDATA%\com.skyblueee.keylayer\config.json`（首次运行自动生成，改完 1 秒内热加载，无需重启）：
+
+```json
+{ "passthroughApps": ["clash-verge.exe", "Clash for Windows.exe"] }
+```
+
+- 匹配规则：进程文件名**全等**、大小写不敏感（`clash-verge.exe`，不是通配符）。
+- 名单里通常是「需要录制热键 / 需要真 Alt」的软件；浏览器这类每天要打字的地方不要加，否则映射在那边整体失效。
+- 一次性录制也可以直接在托盘面板里停用映射，录完再打开。
 
 ## 真机验证记录（2026-11-11）
 

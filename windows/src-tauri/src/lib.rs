@@ -148,6 +148,20 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// 首次运行时写入的默认配置：这些进程里按键完全透传。
+/// 主要用于热键录制框 —— 录制时要求 Alt 是「真」的 Alt，而映射模式会暂扣左 Alt。
+const DEFAULT_CONFIG: &str = "{\n  \"passthroughApps\": [\n    \"clash-verge.exe\",\n    \"clash-verge-rev.exe\",\n    \"Clash for Windows.exe\"\n  ]\n}\n";
+
+fn config_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_config_dir().ok()?;
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("config.json");
+    if !path.exists() {
+        let _ = std::fs::write(&path, DEFAULT_CONFIG);
+    }
+    Some(path)
+}
+
 fn state_file(app: &tauri::AppHandle) -> Option<PathBuf> {
     app.path()
         .app_config_dir()
@@ -299,7 +313,7 @@ pub fn run() {
                     })
                     .build(app)?;
 
-                hook::start(enabled.clone(), hook_ok.clone());
+                hook::start(enabled.clone(), hook_ok.clone(), config_file(app.handle()));
             }
 
             // 调试用：KEYLAYER_SHOW_PANEL=1 时启动即弹出面板，便于截图与 UI 验收
