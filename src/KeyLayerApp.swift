@@ -179,6 +179,11 @@ final class TapManager: ObservableObject {
     @Published var loginEnabled = SMAppService.mainApp.status == .enabled
     @Published var loginError: String?
     @Published var tapOK = false
+    // 输入监控（ListenEvent）与辅助功能是两套授权。.cghidEventTap 要的是前者，
+    // 只调 AXIsProcessTrustedWithOptions 只会弹「设备控制与数据访问」，
+    // App 不会出现在「输入监控」列表里，手动添加也常常对不上。
+    @Published var listenOK = CGPreflightListenEventAccess()
+    var retryLogs = 0
     var onEnabledChange: ((Bool) -> Void)?
     let tap = EventTap()
     // 逐键日志开关：环境变量 KEYLAYER_DEBUG=1，或
@@ -195,11 +200,17 @@ final class TapManager: ObservableObject {
         if debugEnabled { logSink = { uiLog($0) } }
         tapOK = tap.install(debug: debugEnabled, useSession: false, cmdOnly: false)
         tap.setEnabled(enabled)
-        uiLog("TapManager init: enabled=\(enabled) tapOK=\(tapOK) trusted=\(trusted)")
+        uiLog("TapManager init: enabled=\(enabled) tapOK=\(tapOK) trusted=\(trusted) listen=\(listenOK)")
+        if !tapOK {
+            // 主动请求输入监控，让 App 进入系统的「输入监控」列表
+            listenOK = CGRequestListenEventAccess()
+            uiLog("已请求输入监控: granted=\(listenOK) preflight=\(CGPreflightListenEventAccess())")
+        }
         Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.trusted = AXIsProcessTrusted()
+                self.listenOK = CGPreflightListenEventAccess()
                 // 以 CGEvent.tapCreate 的实际结果为准：macOS 27 把「辅助功能」
                 // 改名为「设备控制与数据访问」后，AXIsProcessTrusted() 可能误报，
                 // 不能让它卡住事件 tap 的创建。
@@ -209,6 +220,9 @@ final class TapManager: ObservableObject {
                     if ok {
                         self.tap.setEnabled(self.enabled)
                         uiLog("事件 tap 已建立，权限实际生效")
+                    } else if self.retryLogs < 5 {
+                        self.retryLogs += 1
+                        uiLog("tap 仍无法建立 trusted=\(self.trusted) listen=\(self.listenOK)")
                     }
                 }
             }
@@ -226,6 +240,14 @@ final class TapManager: ObservableObject {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         let granted = AXIsProcessTrustedWithOptions(options)
         uiLog("已弹出辅助功能授权请求, 当前=\(granted)")
+    }
+
+    // 两套授权都要请求：.cghidEventTap 依赖「输入监控」，
+    // 只弹辅助功能那个对话框，App 不会出现在「输入监控」列表里。
+    func requestPermissions() {
+        requestAccessibility()
+        listenOK = CGRequestListenEventAccess()
+        uiLog("已请求输入监控: granted=\(listenOK) preflight=\(CGPreflightListenEventAccess())")
     }
 
     func openAccessibility() {
@@ -293,7 +315,7 @@ struct ContentView: View {
 
             if !manager.tapOK {
                 VStack(alignment: .leading, spacing: 6) {
-                    Button("请求系统授权") { manager.requestAccessibility() }
+                    Button("请求系统授权") { manager.requestPermissions() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     HStack(spacing: 8) {
@@ -344,7 +366,12 @@ struct ContentView: View {
         if manager.tapOK {
             return manager.enabled ? "生效中 · 事件 tap 正常" : "已停用（开关关闭）"
         }
-        return "事件 tap 未建立 — 请在设备控制与数据访问 / 输入监控中勾选 KeyLayer"
+        // 分开报，避免用户在错误的设置页里反复勾选
+        var missing: [String] = []
+        if !manager.listenOK { missing.append("输入监控") }
+        if !manager.trusted { missing.append("设备控制与数据访问") }
+        if missing.isEmpty { return "事件 tap 未建立 — 稍后自动重试" }
+        return "缺少授权：\(missing.joined(separator: " + "))"
     }
 }
 
