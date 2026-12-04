@@ -69,16 +69,15 @@ Windows 的托盘面板里可以随时停用映射、设置开机自启或退出
 自行构建：
 
 ```bash
-bash scripts/build.sh
+bash scripts/setup-signing.sh   # 一次性：建立稳定的签名证书（放在独立钥匙串，不弹窗）
+bash scripts/build.sh           # 之后每次重建都用它签名，授权不会失效
 ./KeyLayer --self-test
 open "$PWD/KeyLayer.app"
 ```
 
-重建后如果权限失效，运行：
+首次运行需要在「设备控制与数据访问」和「输入监控」里勾选 KeyLayer，之后重建**不需要**重新授权。
 
-```bash
-bash scripts/fix-permissions.sh
-```
+签名身份不稳定的后果：ad-hoc 签名每次重建都会换 cdhash，系统里已勾选的条目随之失效，表现为「授权反复弹、勾了也没用」。万一回退到了 ad-hoc（`build.sh` 会打印提示），重建后跑一次 `bash scripts/reauthorize.sh` 清记录并重启，再重新勾选。
 
 ## 构建与测试
 

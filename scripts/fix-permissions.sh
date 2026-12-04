@@ -19,41 +19,12 @@ echo "[2/5] 清空失效的旧授权记录"
 tccutil reset Accessibility "$BUNDLE" 2>&1 || echo "  (辅助功能：无记录或已清)"
 tccutil reset ListenEvent "$BUNDLE" 2>&1 || echo "  (输入监控：无记录或已清)"
 
-echo "[3/5] 创建稳定的自签名证书（只需一次）"
-if security find-certificate -c "$CERT" "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1; then
-    echo "  证书已存在，跳过"
-else
-    TMP="$(mktemp -d)"
-    cat > "$TMP/openssl.cnf" <<'CNF'
-[req]
-distinguished_name = dn
-x509_extensions = v3
-prompt = no
-[dn]
-CN = KeyLayer Local Dev
-[v3]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = critical,codeSigning
-CNF
-    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
-        -config "$TMP/openssl.cnf" -keyout "$TMP/key.pem" -out "$TMP/cert.pem" >/dev/null 2>&1
-    # OpenSSL 3 默认加密格式 macOS 钥匙串不认，必须用 legacy 或 3DES/sha1
-    if ! openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-        -out "$TMP/cert.p12" -passout pass:keylayer-local >/dev/null 2>&1; then
-        openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
-            -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-            -out "$TMP/cert.p12" -passout pass:keylayer-local
-    fi
-    security import "$TMP/cert.p12" \
-        -k "$HOME/Library/Keychains/login.keychain-db" \
-        -P keylayer-local -T /usr/bin/codesign -A
-    rm -rf "$TMP"
-    echo "  证书已创建（首次可能弹钥匙串授权，点「始终允许」）"
-fi
+echo "[3/5] 准备稳定的签名证书（只需一次）"
+bash scripts/setup-signing.sh
 
 echo "[4/5] 用稳定证书重签 App"
-if codesign --force --deep --sign "$CERT" "$APP" 2>/dev/null; then
+if codesign --force --keychain "$HOME/Library/Keychains/keylayer-signing.keychain-db" \
+        --sign "$CERT" "$APP" 2>/dev/null; then
     echo "  重签完成，新的签名要求："
     codesign -dr - "$APP" 2>&1 | tail -1
 else

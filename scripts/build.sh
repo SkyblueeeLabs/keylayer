@@ -17,7 +17,10 @@ case "$CLI" in
     *)  CLI_PATH="$PWD/$CLI" ;;
 esac
 CERT="KeyLayer Local Dev"
-KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+# 专用签名钥匙串：固定密码，脚本可自行解锁，不触发「想使用钥匙串中的密钥」弹窗
+# （login 钥匙串里的私钥受 ACL 保护，无人值守时 codesign 会一直等，最后超时）
+KEYCHAIN="$HOME/Library/Keychains/keylayer-signing.keychain-db"
+KEYCHAIN_PASS="keylayer-local"
 ICONSET="assets/icons/AppIcon.iconset"
 
 echo "[0/5] 从共享规格生成三端代码"
@@ -54,28 +57,21 @@ cp src/Info.plist "$APP/Contents/Info.plist"
 
 echo "[4/5] 签名"
 rm -rf "$APP/Contents/_CodeSignature"
-if security find-certificate -c "$CERT" "$KEYCHAIN" >/dev/null 2>&1; then
-    # 证书签名偶尔因钥匙串交互挂起，加超时后回退 ad-hoc，保证构建不阻塞
-    if python3 - "$CERT" "$APP" <<'PY'
-import subprocess, sys
-cert, app = sys.argv[1], sys.argv[2]
-try:
-    r = subprocess.run(["codesign", "--force", "--sign", cert, app],
-                       capture_output=True, text=True, timeout=15)
-    sys.exit(r.returncode)
-except subprocess.TimeoutExpired:
-    subprocess.run(["pkill", "-x", "codesign"])
-    sys.exit(124)
-PY
-    then
-        echo "  稳定证书签名（重建不丢授权）"
-    else
-        echo "  [警告] 证书签名未完成，回退 ad-hoc"
-        codesign --force --sign - "$APP"
+# 上次 codesign 被中断会留下 *.cstemp，它会被封进签名导致
+# 「a sealed resource is missing or invalid」，先清掉
+find "$APP" -name "*.cstemp" -delete 2>/dev/null || true
+
+signed=0
+if [ -f "$KEYCHAIN" ] && security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN" 2>/dev/null; then
+    if codesign --force --keychain "$KEYCHAIN" --sign "$CERT" --timestamp=none "$APP" 2>/dev/null; then
+        echo "  证书签名（重建不丢授权）"
+        signed=1
     fi
-else
-    echo "  [提示] 未找到 $CERT，使用 ad-hoc 签名"
-    echo "  建议先运行：bash scripts/fix-permissions.sh"
+fi
+if [ "$signed" -eq 0 ]; then
+    echo "  [提示] 未找到可用的签名钥匙串，使用 ad-hoc"
+    echo "  ad-hoc 每次重建都会让输入监控 / 设备控制与数据访问的授权失效"
+    echo "  修复：bash scripts/setup-signing.sh（一次性，之后重建不再掉授权）"
     codesign --force --sign - "$APP"
 fi
 codesign -dr - "$APP" 2>&1 | tail -1
