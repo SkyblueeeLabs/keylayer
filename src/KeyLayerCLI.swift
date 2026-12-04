@@ -10,6 +10,7 @@ func selfTest() -> Int32 {
     let shift = CGEventFlags.maskShift
     let ctrl = CGEventFlags.maskControl
     var failures = 0
+    var checks = 0
 
     func R(_ k: Int, _ c: String, _ s: String) -> String {
         "replace:\(k):cmd=\(c):shift=\(s):alt=false"
@@ -20,6 +21,7 @@ func selfTest() -> Int32 {
                 frontID: String? = nil) {
         let got = describe(remap(keyCode: code, flags: flags, state: state,
                                  cmdOnly: cmdOnly, frontBundleID: frontID))
+        checks += 1
         let ok = got == want
         print("\(ok ? "PASS" : "FAIL")  \(name)")
         if !ok { print("      got=\(got) want=\(want)"); failures += 1 }
@@ -77,12 +79,23 @@ func selfTest() -> Int32 {
     let okDown = roptDown?.keyCode == 56 && roptDown!.flags.contains(.maskShift) && !roptDown!.flags.contains(.maskAlternate)
     let okUp = roptUp?.keyCode == 56 && !roptUp!.flags.contains(.maskShift) && !roptUp!.flags.contains(.maskAlternate)
     let okOther = roptOther == nil
+    checks += 3
     print("\(okDown ? "PASS" : "FAIL")  右 Option 按下 → Shift")
     print("\(okUp ? "PASS" : "FAIL")  右 Option 松开 → 释放 Shift")
     print("\(okOther ? "PASS" : "FAIL")  左 Option 不受影响")
     if !(okDown && okUp && okOther) { failures += 1 }
 
-    let total = 40
+    // 右 Option 充当 Shift 时，物理事件仍带 maskAlternate。不换成 Shift 的话
+    // ⌥(右)+m 会被 remap 判成 Option 组合 → 滚轮动作 → 字母连同 keyUp 一起被吞。
+    let norm = normalizeRightOptionFlags(opt, rightOptionAsShift: true)
+    let normOk = !norm.contains(.maskAlternate) && norm.contains(.maskShift)
+    let normIdle = normalizeRightOptionFlags(opt, rightOptionAsShift: false) == opt
+    checks += 2
+    print("\(normOk ? "PASS" : "FAIL")  右 Option 期间 Option 位换成 Shift")
+    print("\(normIdle ? "PASS" : "FAIL")  未按右 Option 时标志不变")
+    if !(normOk && normIdle) { failures += 1 }
+
+    let total = checks
     print(failures == 0 ? "\n\(total)/\(total) 通过" : "\n\(failures) 组失败")
     return failures == 0 ? 0 : 1
 }

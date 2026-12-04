@@ -181,13 +181,19 @@ final class TapManager: ObservableObject {
     @Published var tapOK = false
     var onEnabledChange: ((Bool) -> Void)?
     let tap = EventTap()
+    // 逐键日志开关：环境变量 KEYLAYER_DEBUG=1，或
+    // `defaults write com.skyblueee.keylayer KeyLayerDebug -bool true`（便于在已装好的
+    // App 上临时打开，不用改启动方式）。日志写进 KeyLayer.runtime.log。
+    let debugEnabled = ProcessInfo.processInfo.environment["KEYLAYER_DEBUG"] == "1"
+        || UserDefaults.standard.bool(forKey: "KeyLayerDebug")
 
     init() {
         // 新键优先；旧键是改名前的状态，保留读取以免用户设置丢失
         let stored = UserDefaults.standard.object(forKey: "KeyLayerEnabled") as? Bool
             ?? UserDefaults.standard.object(forKey: "KeyMapEnabled") as? Bool
         enabled = stored ?? true
-        tapOK = tap.install(debug: false, useSession: false, cmdOnly: false)
+        if debugEnabled { logSink = { uiLog($0) } }
+        tapOK = tap.install(debug: debugEnabled, useSession: false, cmdOnly: false)
         tap.setEnabled(enabled)
         uiLog("TapManager init: enabled=\(enabled) tapOK=\(tapOK) trusted=\(trusted)")
         Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -198,7 +204,7 @@ final class TapManager: ObservableObject {
                 // 改名为「设备控制与数据访问」后，AXIsProcessTrusted() 可能误报，
                 // 不能让它卡住事件 tap 的创建。
                 if !self.tapOK {
-                    let ok = self.tap.install(debug: false, useSession: false, cmdOnly: false)
+                    let ok = self.tap.install(debug: self.debugEnabled, useSession: false, cmdOnly: false)
                     self.tapOK = ok
                     if ok {
                         self.tap.setEnabled(self.enabled)

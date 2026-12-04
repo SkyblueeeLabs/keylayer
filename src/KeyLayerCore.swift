@@ -4,8 +4,11 @@ import Cocoa
 // 证据：KeyLayer_recovered.ahk（AutoHotkey 脚本，从历史 KeyMap.exe 的资源段恢复）
 // CLI 与菜单栏 App 共用本文件；本文件不含程序入口。
 
+// App 里 stdout 不可见，允许把日志重定向到界面日志文件（KEYLAYER_DEBUG=1 时启用）
+var logSink: ((String) -> Void)?
+
 func log(_ s: String) {
-    print(s)
+    if let sink = logSink { sink(s) } else { print(s) }
     fflush(stdout)
 }
 
@@ -22,6 +25,27 @@ struct ModifierState {
     var command = false
     var option = false
     var rightControl = false
+    // 右 Option 正在充当 Shift。此时物理事件仍带 maskAlternate，
+    // 必须在进入映射前换成 maskShift，否则 ⌥(右)+m 会命中滚轮映射把字母吃掉。
+    var rightOptionAsShift = false
+
+    mutating func reset() {
+        command = false
+        option = false
+        rightControl = false
+        rightOptionAsShift = false
+    }
+}
+
+// 把「右 Option 当作 Shift」期间的 maskAlternate 换成 maskShift。
+// 不这样做的话，⌥(右)+m/n/h/y 会被 remap 判成 Option 组合 → 返回滚轮动作 →
+// 事件的 keyDown/keyUp 一起被吞掉，字母打不出来（且没有任何视觉反馈）。
+func normalizeRightOptionFlags(_ flags: CGEventFlags, rightOptionAsShift: Bool) -> CGEventFlags {
+    guard rightOptionAsShift, flags.contains(.maskAlternate) else { return flags }
+    var nf = flags
+    nf.remove(.maskAlternate)
+    nf.insert(.maskShift)
+    return nf
 }
 
 struct KeyStroke {
@@ -174,17 +198,28 @@ final class EventTap {
             let me = Unmanaged<EventTap>.fromOpaque(refcon).takeUnretainedValue()
 
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                // 期间的事件全丢了，修饰键状态不可信；不清空会留下「幽灵 Option」，
+                // 解禁后普通 m/n/h/y 被当成 Option 组合吃掉。
+                me.state.reset()
                 if me.enabled, let tap = me.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                 return Unmanaged.passUnretained(event)
             }
-            guard me.enabled else { return Unmanaged.passUnretained(event) }
 
-            let flags = event.flags
             let code = event.getIntegerValueField(.keyboardEventKeycode)
+            var flags = event.flags
 
+            // 修饰键状态必须无条件同步，不能放在 enabled 判断之后：
+            // 停用期间按下的修饰键若不同步，重新启用后残留的 option/command
+            // 会把普通字母当成映射键吞掉（m/n → 水平滚轮，没有任何反馈）。
             if type == .flagsChanged {
                 if code == 61 {
-                    if let m = rightOptionToShift(keyCode: code, flags: flags) {
+                    let altDown = flags.contains(.maskAlternate)
+                    // 右 Option 只在启用时充当 Shift；停用时保持原生行为
+                    let asShift = me.enabled && altDown
+                    me.state.rightOptionAsShift = asShift
+                    me.state.option = altDown && !asShift
+                    me.state.command = flags.contains(.maskCommand)
+                    if asShift, let m = rightOptionToShift(keyCode: code, flags: flags) {
                         event.flags = m.flags
                         event.setIntegerValueField(.keyboardEventKeycode, value: m.keyCode)
                         if me.debug { log("FLAG 右Option -> Shift [\(modifierLabels(m.flags))]") }
@@ -199,8 +234,17 @@ final class EventTap {
                 }
                 return Unmanaged.passUnretained(event)
             }
+            guard me.enabled else { return Unmanaged.passUnretained(event) }
             guard type == .keyDown || type == .keyUp else {
                 return Unmanaged.passUnretained(event)
+            }
+
+            // 右 Option 充当 Shift 时，物理事件仍带 maskAlternate：先换成 Shift，
+            // 再进映射逻辑，同时让下游 App 看到 Shift（否则 ⌘ 之类的组合也会错）。
+            let normalized = normalizeRightOptionFlags(flags, rightOptionAsShift: me.state.rightOptionAsShift)
+            if normalized != flags {
+                flags = normalized
+                event.flags = normalized
             }
 
             if !me.sawKey { me.sawKey = true; log("[tap 已收到键盘事件]") }
@@ -252,6 +296,9 @@ final class EventTap {
 
     func setEnabled(_ on: Bool) {
         enabled = on
+        // 重新启用时丢弃可能残留的修饰键状态：停用期间漏掉的 keyUp 会让
+        // option/command 一直为 true，启用后普通字母直接被映射吞掉。
+        if on { state.reset() }
         if let tap = tap { CGEvent.tapEnable(tap: tap, enable: on) }
         log("  映射已\(on ? "启用" : "停用")")
     }
