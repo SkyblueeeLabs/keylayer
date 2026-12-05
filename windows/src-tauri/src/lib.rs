@@ -149,8 +149,8 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-/// 首次运行时写入的默认配置：这些进程里按键完全透传。
-/// 主要用于热键录制框 —— 录制时要求 Alt 是「真」的 Alt，而映射模式会暂扣左 Alt。
+/// 首次运行时写入的默认配置：这些进程里按键完全透传（连 Alt 映射也不触发）。
+/// 0.1.1 起左 Alt 本就透传，此名单用于「某应用里完全不希望触发映射」的场景（如游戏、热键录制框）。
 const DEFAULT_CONFIG: &str = "{\n  \"passthroughApps\": [\n    \"clash-verge.exe\",\n    \"clash-verge-rev.exe\",\n    \"Clash for Windows.exe\"\n  ]\n}\n";
 
 fn config_file(app: &tauri::AppHandle) -> Option<PathBuf> {

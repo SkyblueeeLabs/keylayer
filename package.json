@@ -1,7 +1,7 @@
 {
   "name": "keylayer-workspace",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "KeyLayer 双端工作区：共享规格驱动 macOS (Swift) 与 Windows (Tauri/Rust) 构建",
   "scripts": {

@@ -20,18 +20,18 @@
 
 ## 下载
 
-两端都在 [Releases](https://github.com/SkyblueeeLabs/keylayer/releases/latest) 提供，当前版本 `0.1.0`。
+两端都在 [Releases](https://github.com/SkyblueeeLabs/keylayer/releases/latest) 提供，当前版本 `0.1.1`。
 
 **Windows**
 
-- **免安装**：`KeyLayer_0.1.0_x64_portable.exe`，单个文件，复制到任意目录即可，不需要同目录 DLL。
-- **安装版**：`KeyLayer_0.1.0_x64-setup.exe`（NSIS）或 `KeyLayer_0.1.0_x64_en-US.msi`。
+- **免安装**：`KeyLayer_0.1.1_x64_portable.exe`，单个文件，复制到任意目录即可，不需要同目录 DLL。
+- **安装版**：`KeyLayer_0.1.1_x64-setup.exe`（NSIS）或 `KeyLayer_0.1.1_x64_en-US.msi`。
 
 **macOS**
 
-- `KeyLayer_0.1.0_macos_arm64.zip`：Apple Silicon（arm64），macOS 13+。解压后把 `KeyLayer.app` 拖进「应用程序」。
+- `KeyLayer_0.1.1_macos_arm64.zip`：Apple Silicon（arm64），macOS 13+。解压后把 `KeyLayer.app` 拖进「应用程序」。
 
-文件校验和见同页的 `SHA256SUMS.txt`。
+文件校验和见同页的 `SHA256SUMS.txt`。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 两端构建都没有代码签名。Windows 上 SmartScreen 可能提示，选择「更多信息 → 仍要运行」即可；macOS 版是本机自签名、未经 Apple 公证，首次打开需右键 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/KeyLayer.app`。也可以直接从源码构建。
 
@@ -107,7 +107,7 @@ Windows 侧的构建细节、真机验证记录和调试开关见 [`windows/READ
 
 - macOS：滚轮方向受「自然滚动」设置影响；右 `⌥` → `⇧` 在个别应用中仍需实测；`⌥D` 是破坏性操作，误触会删除整行。
 - Windows：点面板外自动收起依赖真实前台焦点；以管理员权限运行的窗口可能拦截钩子；对外分发需要代码签名。
-- Windows：左 Alt 是触发键，映射期间会被全局暂扣，其它软件（含热键录制框）看不到 Alt。把该软件的进程名加进 `%APPDATA%\com.skyblueee.keylayer\config.json` 的 `passthroughApps` 即可让它完全透传，详见 [`windows/README.md`](windows/README.md)。
+- Windows：左 Alt 现为透传（不再暂扣），命中映射键时短暂插入一个无害的掩码键（`0xE8`）抑制菜单栏，对游戏 / `Alt+左键` / 热键录制框无影响。若想让某应用完全不做映射（连 `Alt+I/J/K/L` 也不拦），把进程名加进 `%APPDATA%\com.skyblueee.keylayer\config.json` 的 `passthroughApps`，详见 [`windows/README.md`](windows/README.md)。
 - 原脚本的输入法状态浮窗、中键手势、Win 键组合等未移植，详见 [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md)。
 
 ## 隐私

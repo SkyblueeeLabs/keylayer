@@ -2,7 +2,7 @@
 
 用 Tauri v2（Rust + WebView2）重写的 Windows 版，**按 `spec/keybindings.json` 的行为规格重建**，不是给原来的 `KeyMap.exe` 套壳。这样不再内嵌 GPLv2 的 AutoHotkey 解释器，可以干净地按 MIT 授权；托盘弹窗界面也能和 macOS 版保持同一套视觉。
 
-> **状态：已编译、已打包、核心键位已在 Windows 11 真机验证**（Rust 1.99 / Tauri 2.12 / MSVC）。下文「真机验证记录」列出了实际测过的项；未自动化或仍需手动确认的项单独列出。
+> **状态：已编译、已打包、核心键位已在 Windows 11 真机验证**（Rust 1.99 / Tauri 2.12 / MSVC）。0.1.1 起左 Alt 改为「透传 + Menu Mask Key」，Alt 相关手感需按新方案复测（见下文「真机验证记录」）。未自动化或仍需手动确认的项单独列出。
 
 ## 前置
 
@@ -25,7 +25,7 @@ npm run build -- --no-bundle   # 只编译 exe，不打包安装器（CI 用）
 
 ```bash
 node spec/verify.mjs                 # 共享规格 40 项（Node 参考实现，跨平台）
-cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生成表检查
+cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + alt_state 单测 + 生成表检查
 ```
 
 ## 已实现
@@ -37,37 +37,37 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 | 右 Ctrl + B/G 打开网址（AHK 95-100 行） | `hook.rs`：`GetAsyncKeyState(VK_RCONTROL)` 区分左右 |
 | VS Code 内 `Alt+D` 放行（AHK 63-68 行） | `hook.rs`：`GetForegroundWindow` + `QueryFullProcessImageNameW` |
 | Alt+Shift 保留选区 | `hook.rs`：不重复注入已按下的 Shift |
+| 左 Alt 透传 + 菜单栏抑制 | `alt_state.rs`（`LeftAltState`）+ `hook.rs`：命中映射键时发 Menu Mask Key `0xE8` |
 | 托盘面板 | `lib.rs`：按托盘位置 / 显示器边界定位、失焦收起、点击防抖、透明无边框、按内容自适应高度 |
 | 启用状态持久化 | `%APPDATA%\com.skyblueee.keylayer\state.json` |
-| 前台进程放行名单 | `hook.rs`：`passthroughApps`，命中后整键透传（热键录制框需要真 Alt） |
+| 前台进程放行名单 | `hook.rs`：`passthroughApps`，命中后整键透传（让指定应用完全不做映射，如游戏里想用原生 Alt 组合） |
 | 开机自启 | 官方 `tauri-plugin-autostart`（HKCU Run） |
 | 钩子失败自动重试 | `hook.rs` 安装循环 |
 
-### 两个关键实现细节
+### 三个关键实现细节
 
-1. **Alt 缓冲转发。** 直接把左 Alt 透传给目标应用会让它进入菜单模式，随后合成的 Home / 方向键会被菜单吃掉（记事本、WinForms 上都能复现）。现在左 Alt 先被钩子暂扣：
-   - 命中映射：目标应用完全看不到 Alt，直接收到合成键；
-   - 非映射组合（Alt+Tab、Alt+F4、白名单放行等）：放行前补发一次 Alt 按下，松开时再补 Alt 抬起；
-   - 单独按 Alt：松开时补一次 Alt 轻点，保留系统菜单栏行为。
+1. **透传 Alt + Menu Mask Key。** 左 Alt 按下 / 抬起都原样透传给系统，不再暂扣，所以游戏自由视角、`Alt+左键`、`Alt+Tab`、热键录制框都保持 Windows 原生手感，也不会因漏掉 Alt 抬起而全局卡死。只有在按住 Alt 期间**命中过映射键**时，才在临时抬起 Alt / 最终松开前插入一次未分配的掩码键 `0xE8`（同 AutoHotkey `#MenuMaskKey`、PowerToys），阻止 Windows 激活窗口菜单栏把随后的方向键 / Home 吃掉。状态由 `alt_state.rs` 的 `LeftAltState` 维护，并用 `GetAsyncKeyState(VK_LMENU)` 对账清理高权限切窗后的残留。
 
 2. **扩展键标志。** `Home/End/方向键` 属于扩展键，注入时必须带 `KEYEVENTF_EXTENDEDKEY`；否则删整行只会删掉换行符，不会删掉整行。已用原生按键序列对照验证。
 
 3. **托盘 Click 会发两次。** Windows 下 `TrayIconEvent::Click` 在按下和抬起时各发一次（`button_state` 区分）。只处理抬起，否则一次点击会把面板「打开又关掉」——表现为闪一下。另加 400ms 显示宽限期，避免点击托盘时系统短暂抢焦点导致误收起。
 
-## Alt 为什么会被「占用」
+## Alt 透传、菜单栏抑制与放行名单
 
-左 Alt 是触发键，钩子必须暂扣它。实测（WinForms TextBox + MenuStrip，`SendInput` 直接注入，绕过本程序）：
+0.1.1 起采用与 AutoHotkey `#MenuMaskKey` 一致的方案：**左 Alt 始终原样透传**，从不暂扣或吞掉。因此游戏自由视角、`Alt+左键`、Clash 等热键录制框、`Alt+Tab` 切进管理员窗口都保持原生手感，也不会因为漏掉某次 Alt 抬起而全局卡死。
 
-| 注入序列 | 光标位移 | 说明 |
-| --- | --- | --- |
-| 仅 Right | 3 → 4 | 基线，注入链路正常 |
-| Alt↓ → (Alt↑ + Right) 同一批 | 3 → 3 | 菜单模式把方向键吃掉 |
-| Alt↓ → Right（Alt 仍按着） | 3 → 3 | 变成 `WM_SYSKEYDOWN`，控件不当作方向键 |
-| Alt↓ → 等 400ms → (Alt↑ + Right) | 3 → 3 | 同上，与间隔无关 |
+代价是：应用一旦看到 Alt，就可能把随后合成的方向键当成菜单模式处理而失效。解决办法不是收回 Alt，而是在**命中映射键**时插一个无害的「掩码键」`0xE8` 来抑制菜单栏激活，流程是：
 
-结论：**「让目标应用看到 Alt」和「送出裸方向键」不可兼得**。应用一旦收到过 Alt，就进入菜单模式 / 系统键通道，合成的 Home、方向键会被吃掉。所以映射期间全局都看不到左 Alt —— 这是设计代价，不是 Clash 的问题。
+1. 按住 Alt 期间按下映射键（如 `Alt+I`）；
+2. 先发一次 `0xE8` 掩码键（未分配的虚拟键码，不触发任何应用快捷键），取消菜单栏聚焦；
+3. 临时抬起 Alt → 发送目标键（方向 / Home / End / 滚轮）→ 恢复 Alt 按下；
+4. 若本次按住 Alt 期间命中过映射键，物理松开 Alt 前再补一次掩码键。
 
-代价的解法是放行名单：前台窗口命中名单时，钩子一个键都不拦，Alt 原样透传。
+所以**单纯按 Alt 或 `Alt+非映射键`（`Alt+Tab`、`Alt+左键` 等）完全不发掩码键**，系统菜单栏行为保持不变；只有真正用 `Alt+I/J/K/L…` 时才抑制菜单栏。
+
+### 放行名单（可选）
+
+绝大多数场景已不需要放行名单（Alt 本就透传）。仍保留 `passthroughApps`，用于「某应用里希望**完全不触发**任何映射」的情况（例如想在游戏里也用 Alt 原生组合）：
 
 配置文件 `%APPDATA%\com.skyblueee.keylayer\config.json`（首次运行自动生成，改完 1 秒内热加载，无需重启）：
 
@@ -76,10 +76,13 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 ```
 
 - 匹配规则：进程文件名**全等**、大小写不敏感（`clash-verge.exe`，不是通配符）。
-- 名单里通常是「需要录制热键 / 需要真 Alt」的软件；浏览器这类每天要打字的地方不要加，否则映射在那边整体失效。
+- 命中后钩子一个键都不拦，全部原样透传。
+- 浏览器这类每天要打字的地方不要加，否则映射在那边整体失效。
 - 一次性录制也可以直接在托盘面板里停用映射，录完再打开。
 
-## 真机验证记录（2026-11-11）
+## 真机验证记录（2026-11-11，0.1.0 旧 Alt 方案）
+
+> 下表为 0.1.0「暂扣 Alt」方案下的实测结果。0.1.1 已改为「透传 Alt + Menu Mask Key」，**Alt 相关手感（游戏、`Alt+左键`、热键录制、菜单栏是否被抑制）需按新方案重新真机复测**；其余非 Alt 项（映射键位、右 Alt→Shift、右 Ctrl 打开网址、托盘行为等）仍适用。
 
 | 用例 | 方法 | 结果 |
 | --- | --- | --- |
@@ -95,7 +98,7 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 | 面板开关关闭后不再映射 | 关闭开关后重放按键 + 日志 | 通过（无 action 记录） |
 | 启用状态重启保留 | 关闭 → 重启 → UIA 读取开关 | 通过（`{"enabled":false}`） |
 | 开机自启开 / 关 | UIA 点击 + 检查 HKCU Run | 通过（写入 / 删除 `KeyLayer` 值） |
-| 共享用例 | `cargo test` / `npm run check` | 3/3、40/40 |
+| 共享用例 | `cargo test` / `npm run check` | 全通过（含 `alt_state` 单测）、40/40 |
 
 ## 调试开关（仅本机测试用）
 
@@ -115,7 +118,7 @@ cd windows/src-tauri && cargo test   # Rust 复用同一份 40 项用例 + 生�
 | 右 Ctrl+G 打开 Google | 与 B 共用同一段代码，仅 B 做了外部浏览器实测；Google 在部分地区不可达 |
 | VS Code 运行时白名单 | 进程名获取已验证（日志显示 `Notepad.exe`），未在真实 VS Code 内逐键复测 |
 | 失焦自动收起 | 依赖真实前台焦点，自动化环境拿不到可靠焦点；托盘开/关本身已回放验证，收起行为需手动点验 |
-| 高完整性级别窗口 | 低级钩子对以管理员运行的前台窗口可能失效 |
+| 高完整性级别窗口 | 低级钩子在以管理员运行的前台窗口上可能收不到事件；左 Alt 已透传，切回普通窗口时用 `GetAsyncKeyState` 对账清理残留 |
 | 多显示器 / 混合 DPI | 定位按物理坐标 + 当前显示器边界夹取；混合 DPI 下建议实机再点一次 |
 | `Alt+H/Y` 在 VS Code 内 | 原脚本有 VS Code 分支，骨架仍一律映射为滚轮 |
 | 代码签名 | 对外分发需要 Authenticode 证书，否则 SmartScreen 会拦 |
