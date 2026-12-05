@@ -1,7 +1,9 @@
 //! Windows 全局键盘钩子 `WH_KEYBOARD_LL`。
 //!
-//! 这是按行为规格重建的实现，不是从 KeyMap.exe 反汇编得来的代码。
-//! 所有合成事件都带 `dwExtraInfo` 标记，钩子据此跳过自身事件，避免递归改写。
+//! 采用与 AutoHotkey（`#MenuMaskKey`）一致的「透传左 Alt + 菜单掩码键」方案：
+//! - 左 Alt 按下/抬起原样透传给系统，不干扰游戏自由视角、Alt+左键、Alt+Tab 与热键录制；
+//! - 命中映射键时，先发送未分配的掩码键 `0xE8` 取消菜单栏激活，再临时抬起 Alt、发送目标键并恢复 Alt；
+//! - 所有合成事件都带 `dwExtraInfo` 标记，钩子据此跳过自身事件，避免递归改写。
 
 #![cfg(windows)]
 
@@ -26,6 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, MSG, WH_KEYBOARD_LL,
 };
 
+use crate::alt_state::LeftAltState;
+
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -37,6 +41,9 @@ const WHEEL_DELTA: i32 = 120;
 const MAGIC: usize = 0x4B4C_5941; // "KLYA"
 /// 个别键盘/驱动上报通用 Alt 而不是左右 Alt
 const VK_ALT_GENERIC: u8 = 0x12;
+/// 菜单掩码键（Win32 未分配虚拟键码，同 PowerToys / AHK `#MenuMaskKey vkE8`）：
+/// 在 Alt 临时抬起或最终松开前发送，阻止 Windows 把焦点切进窗口菜单栏，且不触发任何应用快捷键。
+const VK_MENU_MASK: u16 = 0xE8;
 
 #[repr(C)]
 struct KbdLlHookStruct {
@@ -51,18 +58,14 @@ static ENABLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static HOOK_OK: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// 右 Alt 正在充当 Shift（按下时吞掉原键并合成 Shift）。
 static RALT_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// 左 Alt 被钩子暂扣中：先不发给目标应用，等确定是映射组合还是普通 Alt 组合。
-static ALT_HELD: AtomicBool = AtomicBool::new(false);
-/// 已把 Alt 补发给目标应用（非映射组合需要）。
-static ALT_EMITTED: AtomicBool = AtomicBool::new(false);
-/// 本次按住 Alt 期间命中过映射键，松开 Alt 时不再补一次「单独 Alt」。
-static ALT_CONSUMED: AtomicBool = AtomicBool::new(false);
+/// 左 Alt 透传状态机（记录是否命中过映射键，以决定松开时是否发送 Menu Mask Key）。
+static ALT_STATE: LeftAltState = LeftAltState::new();
 /// 仅用于自动化测试：允许处理非本程序合成的注入事件。
 static ALLOW_INJECTED: AtomicBool = AtomicBool::new(false);
 /// 仅用于调试：逐键记录 vk / 修饰键 / 动作（含放行）。
 static DEBUG_KEYS: AtomicBool = AtomicBool::new(false);
 
-/// 放行名单：前台窗口属于这些进程时完全不做映射（Alt 原样透传）。
+/// 可选放行名单：前台窗口属于这些进程时完全不做任何映射（连 Alt+I/J/K/L 也不拦截）。
 /// 名单来自 `config.json` 的 `passthroughApps`，文件改动会在 1 秒内自动生效。
 static PASSTHROUGH: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -129,18 +132,12 @@ fn next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// 完全透传：把暂扣 / 替身的修饰键先还给系统，再放行当前事件。
+/// 完全透传：释放右 Alt 替身 Shift 并清掉内部状态，左 Alt 本身已透传给系统无需补发。
 unsafe fn release_and_pass(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if RALT_ACTIVE.swap(false, Ordering::Relaxed) {
         send(&[key_input(VK_SHIFT, true)]);
     }
-    // 暂扣的 Alt 交还给系统，后续物理 Alt 松开由系统处理
-    let held = ALT_HELD.swap(false, Ordering::Relaxed);
-    let emitted = ALT_EMITTED.swap(false, Ordering::Relaxed);
-    ALT_CONSUMED.store(false, Ordering::Relaxed);
-    if held && !emitted {
-        send(&[key_input(VK_LMENU, false)]);
-    }
+    ALT_STATE.reset();
     next(code, wparam, lparam)
 }
 
@@ -162,7 +159,12 @@ fn passthrough_active() -> bool {
             let name = process_name(hwnd);
             let hit = name
                 .as_deref()
-                .map(|n| PASSTHROUGH.get().map(|l| l.read().map(|l| matches_list(n, &l)).unwrap_or(false)).unwrap_or(false))
+                .map(|n| {
+                    PASSTHROUGH
+                        .get()
+                        .map(|l| l.read().map(|l| matches_list(n, &l)).unwrap_or(false))
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
             FRONT_PASSTHROUGH.store(hit, Ordering::Relaxed);
             if hit {
@@ -256,7 +258,6 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         .get()
         .map(|e| e.load(Ordering::Relaxed))
         .unwrap_or(false);
-    // 停用，或前台进程在放行名单里（例如 Clash 的热键录制框）：一个键都不拦
     if !enabled || passthrough_active() {
         return release_and_pass(code, wparam, lparam);
     }
@@ -279,33 +280,26 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         return 1;
     }
 
-    // 左 Alt 是触发键：先暂扣，映射命中时目标应用完全看不到 Alt，
-    // 否则目标会进入菜单模式，把随后合成的方向键 / Home 吃掉。
+    // 左 Alt 原样透传给系统（同 AutoHotkey）：不暂扣、不吞键。
+    // 若按住期间命中过映射键，在放行物理 Alt UP 前补发一次 Mask Key，防止激活窗口菜单栏。
     if vk == VK_LMENU as u8 || vk == VK_ALT_GENERIC {
         if is_down {
-            ALT_HELD.store(true, Ordering::Relaxed);
-            ALT_EMITTED.store(false, Ordering::Relaxed);
-            ALT_CONSUMED.store(false, Ordering::Relaxed);
-        } else if ALT_HELD.swap(false, Ordering::Relaxed) {
-            if ALT_EMITTED.swap(false, Ordering::Relaxed) {
-                send(&[key_input(VK_LMENU, true)]);
-            } else if !ALT_CONSUMED.swap(false, Ordering::Relaxed) {
-                // 单独按了一下 Alt：补一次轻点，保留系统菜单栏行为
-                send(&[key_input(VK_LMENU, false), key_input(VK_LMENU, true)]);
-            }
+            ALT_STATE.on_alt_down();
+        } else if ALT_STATE.on_alt_up() {
+            send(&[key_input(VK_MENU_MASK, false), key_input(VK_MENU_MASK, true)]);
         }
         debug_log(&format!(
-            "LAlt {} vk={vk} held={} emitted={} consumed={}",
+            "LAlt {} vk={vk} held={} consumed={}",
             if is_down { "down" } else { "up" },
-            ALT_HELD.load(Ordering::Relaxed),
-            ALT_EMITTED.load(Ordering::Relaxed),
-            ALT_CONSUMED.load(Ordering::Relaxed)
+            ALT_STATE.is_held(),
+            ALT_STATE.is_consumed()
         ));
-        return 1;
+        return next(code, wparam, lparam);
     }
 
     let key = vk_to_key(vk);
-    let alt_held = ALT_HELD.load(Ordering::Relaxed);
+    // 左 Alt 全程透传，因此 GetAsyncKeyState(VK_LMENU) 反映真实状态，顺带清理切窗残留
+    let alt_held = ALT_STATE.sync_alt_down(key_down(VK_LMENU));
     let shift = key_down(VK_SHIFT);
     let ctrl_left = key_down(VK_LCONTROL);
     let ctrl_right = key_down(VK_RCONTROL);
@@ -341,28 +335,22 @@ unsafe extern "system" fn callback(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
 
     if action == "pass" {
-        // 非映射组合（Alt+Tab / Alt+F4 / VS Code 白名单放行等）：
-        // 在放行前把暂扣的 Alt 补发给目标应用
-        if is_down && alt_held && !ALT_EMITTED.swap(true, Ordering::Relaxed) {
-            send(&[key_input(VK_LMENU, false)]);
-        }
         return next(code, wparam, lparam);
     }
 
     if is_down && alt_held {
-        ALT_CONSUMED.store(true, Ordering::Relaxed);
+        ALT_STATE.mark_consumed();
     }
-    let alt_emitted = ALT_EMITTED.load(Ordering::Relaxed);
 
     debug_log(&format!(
-        "key={key} down={is_down} mods={mods:?} altEmitted={alt_emitted} front={front:?} action={action} shift={keep_shift}"
+        "key={key} down={is_down} mods={mods:?} front={front:?} action={action} shift={keep_shift}"
     ));
 
-    // 动作只在 keyDown 执行一次；配对 keyUp 吞掉，避免按键状态卡住
+    // 动作只在 keyDown 执行一次；配对 keyUp 吞掉，避免字母泄露
     if is_down {
-        execute(&action, keep_shift, alt_emitted);
+        execute(&action, keep_shift, alt_held);
     }
-    1 // 吞掉原事件
+    1
 }
 
 // Windows 虚拟键码 → 逻辑键名，由 spec/keybindings.json 生成
@@ -374,19 +362,19 @@ fn key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
-fn execute(action: &str, keep_shift: bool, alt_emitted: bool) {
+fn execute(action: &str, keep_shift: bool, alt_held: bool) {
     match action {
-        "arrow-up" => press(VK_UP, keep_shift, alt_emitted),
-        "arrow-down" => press(VK_DOWN, keep_shift, alt_emitted),
-        "arrow-left" => press(VK_LEFT, keep_shift, alt_emitted),
-        "arrow-right" => press(VK_RIGHT, keep_shift, alt_emitted),
-        "line-start" => press(VK_HOME, keep_shift, alt_emitted),
-        "line-end" => press(VK_END, keep_shift, alt_emitted),
-        "delete-line" => delete_line(alt_emitted),
-        "scroll-down" => wheel(false, -3, alt_emitted),
-        "scroll-up" => wheel(false, 3, alt_emitted),
-        "scroll-left" => wheel(true, -3, alt_emitted),
-        "scroll-right" => wheel(true, 3, alt_emitted),
+        "arrow-up" => press(VK_UP, keep_shift, alt_held),
+        "arrow-down" => press(VK_DOWN, keep_shift, alt_held),
+        "arrow-left" => press(VK_LEFT, keep_shift, alt_held),
+        "arrow-right" => press(VK_RIGHT, keep_shift, alt_held),
+        "line-start" => press(VK_HOME, keep_shift, alt_held),
+        "line-end" => press(VK_END, keep_shift, alt_held),
+        "delete-line" => delete_line(alt_held),
+        "scroll-down" => wheel(false, -3, alt_held),
+        "scroll-up" => wheel(false, 3, alt_held),
+        "scroll-left" => wheel(true, -3, alt_held),
+        "scroll-right" => wheel(true, 3, alt_held),
         // 动作名带的是 baidu/google，生成表按按键 b/g 索引
         "open-url:baidu" => open_url("b"),
         "open-url:google" => open_url("g"),
@@ -468,12 +456,18 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
-/// 合成一次按键。触发用的 Alt 必须先「松开」，否则目标应用收到的是 Alt+方向键；
-/// 物理 Alt 仍按着时在结尾补一次 Alt 按下，否则后续 Alt+字母不会再次触发。
-fn press(vk: u16, keep_shift: bool, alt_emitted: bool) {
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(6);
-    if alt_emitted {
-        inputs.push(key_input(VK_LMENU, true));
+/// 临时松开左 Alt 之前先插一次 Mask Key，防止 Windows 激活菜单栏把随后的方向键/Home 吃掉。
+fn push_mask_and_release_alt(inputs: &mut Vec<INPUT>) {
+    inputs.push(key_input(VK_MENU_MASK, false));
+    inputs.push(key_input(VK_MENU_MASK, true));
+    inputs.push(key_input(VK_LMENU, true));
+}
+
+/// 合成一次按键。触发用的 Alt 先用 Mask Key 屏蔽菜单栏并临时抬起，发完目标键后再恢复按下态。
+fn press(vk: u16, keep_shift: bool, alt_held: bool) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
+    if alt_held {
+        push_mask_and_release_alt(&mut inputs);
     }
     let add_shift = keep_shift && !key_down(VK_SHIFT);
     if add_shift {
@@ -484,18 +478,18 @@ fn press(vk: u16, keep_shift: bool, alt_emitted: bool) {
     if add_shift {
         inputs.push(key_input(VK_SHIFT, true));
     }
-    if alt_emitted {
+    if alt_held {
         inputs.push(key_input(VK_LMENU, false));
     }
     send(&inputs);
 }
 
 /// 来自 AHK 脚本 67 行：{Home}+{End}+{Right}{BS}{Home}
-fn delete_line(alt_emitted: bool) {
+fn delete_line(alt_held: bool) {
     let add_shift = !key_down(VK_SHIFT);
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(14);
-    if alt_emitted {
-        inputs.push(key_input(VK_LMENU, true));
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(16);
+    if alt_held {
+        push_mask_and_release_alt(&mut inputs);
     }
     inputs.push(key_input(VK_HOME, false));
     inputs.push(key_input(VK_HOME, true));
@@ -513,20 +507,20 @@ fn delete_line(alt_emitted: bool) {
     inputs.push(key_input(VK_BACK, true));
     inputs.push(key_input(VK_HOME, false));
     inputs.push(key_input(VK_HOME, true));
-    if alt_emitted {
+    if alt_held {
         inputs.push(key_input(VK_LMENU, false));
     }
     send(&inputs);
 }
 
-/// 滚轮前同样先松开 Alt，避免浏览器等应用把 Alt+滚轮当成缩放/自定义快捷键。
-fn wheel(horizontal: bool, amount: i32, alt_emitted: bool) {
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(3);
-    if alt_emitted {
-        inputs.push(key_input(VK_LMENU, true));
+/// 滚轮前同样先屏蔽菜单栏并临时松开 Alt，避免浏览器把 Alt+滚轮当成缩放/自定义快捷键。
+fn wheel(horizontal: bool, amount: i32, alt_held: bool) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(5);
+    if alt_held {
+        push_mask_and_release_alt(&mut inputs);
     }
     inputs.push(wheel_input(horizontal, amount));
-    if alt_emitted {
+    if alt_held {
         inputs.push(key_input(VK_LMENU, false));
     }
     send(&inputs);

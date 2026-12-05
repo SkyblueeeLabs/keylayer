@@ -73,14 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let size = panelSize()
         panel = KeyPanel(contentRect: NSRect(origin: .zero, size: size),
-                         styleMask: [.borderless],
+                         styleMask: [.borderless, .nonactivatingPanel],
                          backing: .buffered,
                          defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .popUpMenu
-        panel.collectionBehavior = [.canJoinAllSpaces, .transient]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -163,8 +163,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             y = max(y, v.minY + 8)
         }
         panel.setFrameOrigin(NSPoint(x: x, y: y))
+        panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         uiLog("panel 展示 anchor=\(anchor) frame=\(panel.frame)")
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPanel()
+        return true
     }
 
     func windowDidResignKey(_ notification: Notification) {

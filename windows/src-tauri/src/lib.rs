@@ -11,6 +11,7 @@ use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 #[cfg(windows)]
 mod hook;
 
+mod alt_state;
 mod generated;
 
 // 原始规格只在测试里读取（跑共享 40 项用例）；运行时逻辑走 generated.rs 的常量表。

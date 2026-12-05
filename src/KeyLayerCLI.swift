@@ -95,6 +95,20 @@ func selfTest() -> Int32 {
     print("\(normIdle ? "PASS" : "FAIL")  未按右 Option 时标志不变")
     if !(normOk && normIdle) { failures += 1 }
 
+    // 漏掉 flagsChanged 抬起（如 Secure Input / 锁屏）时，按键到达后必须清掉幽灵修饰键
+    var ghost = ModifierState(command: true, option: true, rightControl: true, rightOptionAsShift: true)
+    ghost.reconcile(with: [])
+    let ghostCleared = !ghost.command && !ghost.option && !ghost.rightControl && !ghost.rightOptionAsShift
+    let mAfterReconcile = describe(remap(keyCode: 46, flags: [], state: ghost, cmdOnly: false, frontBundleID: nil)) == "pass"
+    var keepRightOpt = ModifierState(command: false, option: false, rightControl: false, rightOptionAsShift: true)
+    keepRightOpt.reconcile(with: opt)
+    let keepRightOptOk = keepRightOpt.rightOptionAsShift && !keepRightOpt.option
+    checks += 3
+    print("\(ghostCleared ? "PASS" : "FAIL")  无修饰键事件清掉残留幽灵状态")
+    print("\(mAfterReconcile ? "PASS" : "FAIL")  对账后普通 m 键正常放行不被吃掉")
+    print("\(keepRightOptOk ? "PASS" : "FAIL")  物理右 Option 仍按住时保留右 Option→Shift 状态")
+    if !(ghostCleared && mAfterReconcile && keepRightOptOk) { failures += 1 }
+
     let total = checks
     print(failures == 0 ? "\n\(total)/\(total) 通过" : "\n\(failures) 组失败")
     return failures == 0 ? 0 : 1

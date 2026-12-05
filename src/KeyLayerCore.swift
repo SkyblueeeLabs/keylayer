@@ -21,6 +21,9 @@ func modifierLabels(_ flags: CGEventFlags) -> String {
     return parts.isEmpty ? "-" : parts.joined(separator: "+")
 }
 
+/// 合成事件的标记（"KLYA"），tap 见到后直接放行，避免二次处理自身注入的事件。
+let syntheticEventMagic: Int64 = 0x4B4C_5941
+
 struct ModifierState {
     var command = false
     var option = false
@@ -34,6 +37,24 @@ struct ModifierState {
         option = false
         rightControl = false
         rightOptionAsShift = false
+    }
+
+    // 与当前键盘事件的实时系统标志对账：
+    // 在密码框（Secure Input）、锁屏唤醒或系统授权弹窗期间，HID tap 会漏掉
+    // flagsChanged 抬起事件且不会触发 tapDisabledByTimeout，导致 state 残留为 true，
+    // 回到普通窗口后 m/n 等映射键被「幽灵修饰键」静默吃掉。
+    // 当物理按键事件的 flags 已不含某修饰位时，强制清掉对应残留状态。
+    mutating func reconcile(with flags: CGEventFlags) {
+        if !flags.contains(.maskCommand) {
+            command = false
+        }
+        if !flags.contains(.maskAlternate) {
+            option = false
+            rightOptionAsShift = false
+        }
+        if !flags.contains(.maskControl) {
+            rightControl = false
+        }
     }
 }
 
@@ -157,6 +178,7 @@ func postKeySequence(_ strokes: [KeyStroke]) {
             guard let e = CGEvent(keyboardEventSource: src,
                                   virtualKey: CGKeyCode(s.keyCode), keyDown: down) else { continue }
             e.flags = s.flags
+            e.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
             e.post(tap: .cghidEventTap)
         }
     }
@@ -166,6 +188,7 @@ func postScroll(dx: Int32, dy: Int32) {
     guard let src = CGEventSource(stateID: .hidSystemState),
           let e = CGEvent(scrollWheelEvent2Source: src, units: .line,
                           wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+    e.setIntegerValueField(.eventSourceUserData, value: syntheticEventMagic)
     e.post(tap: .cghidEventTap)
 }
 
@@ -205,6 +228,10 @@ final class EventTap {
                 return Unmanaged.passUnretained(event)
             }
 
+            if event.getIntegerValueField(.eventSourceUserData) == syntheticEventMagic {
+                return Unmanaged.passUnretained(event)
+            }
+
             let code = event.getIntegerValueField(.keyboardEventKeycode)
             var flags = event.flags
 
@@ -238,6 +265,10 @@ final class EventTap {
             guard type == .keyDown || type == .keyUp else {
                 return Unmanaged.passUnretained(event)
             }
+
+            // 按键到达时先与实时系统 flags 对账，清掉因 Secure Input / 锁屏漏掉
+            // flagsChanged 抬起而残留的幽灵修饰键，再做右 Option → Shift 转换。
+            me.state.reconcile(with: flags)
 
             // 右 Option 充当 Shift 时，物理事件仍带 maskAlternate：先换成 Shift，
             // 再进映射逻辑，同时让下游 App 看到 Shift（否则 ⌘ 之类的组合也会错）。
